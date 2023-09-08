@@ -20,7 +20,6 @@
 #include <fmq/ConvertMQDescriptors.h>
 #include <fmq/EventFlag.h>
 #include <fmq/MessageQueue.h>
-#include <gtest/gtest-death-test.h>
 #include <gtest/gtest.h>
 #include <sys/resource.h>
 #include <atomic>
