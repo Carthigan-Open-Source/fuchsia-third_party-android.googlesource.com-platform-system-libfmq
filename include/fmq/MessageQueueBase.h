@@ -36,9 +36,20 @@ using android::hardware::MQFlavor;
 
 namespace android {
 
+/* sentinel payload type that indicates the MQ will be used with a mismatching
+MQDescriptor type, where type safety must be enforced elsewhere because the real
+element type T is not statically known. This is used to instantiate
+MessageQueueBase instances for Rust where we cannot generate additional template
+instantiations across the language boundary. */
+enum MQErased {};
+
 template <template <typename, MQFlavor> class MQDescriptorType, typename T, MQFlavor flavor>
 struct MessageQueueBase {
     typedef MQDescriptorType<T, flavor> Descriptor;
+    enum Error : int {
+        NONE,
+        POINTER_CORRUPTION, /** Read/write pointers mismatch */
+    };
 
     /**
      * @param Desc MQDescriptor describing the FMQ.
@@ -65,28 +76,47 @@ struct MessageQueueBase {
      */
 
     MessageQueueBase(size_t numElementsInQueue, bool configureEventFlagWord,
-                     android::base::unique_fd bufferFd, size_t bufferSize);
+                     android::base::unique_fd bufferFd, size_t bufferSize)
+        : MessageQueueBase(numElementsInQueue, configureEventFlagWord, std::move(bufferFd),
+                           bufferSize, sizeof(T)) {
+        /* We must not pass sizeof(T) as quantum for MQErased element type. */
+        static_assert(!std::is_same_v<T, MQErased>,
+                      "MessageQueueBase<..., MQErased, ...> must be constructed via a"
+                      " constructor that accepts a descriptor or a quantum size");
+    };
 
     MessageQueueBase(size_t numElementsInQueue, bool configureEventFlagWord = false)
         : MessageQueueBase(numElementsInQueue, configureEventFlagWord, android::base::unique_fd(),
                            0) {}
 
     /**
+     * @param errorDetected Optional output parameter which indicates
+     * any errors that the client might care about.
+     * @param errorMessage Optional output parameter for a human-readable
+     * error description.
+     *
      * @return Number of items of type T that can be written into the FMQ
      * without a read.
      */
-    size_t availableToWrite() const;
+    size_t availableToWrite(Error* errorDetected = nullptr,
+                            std::string* errorMessage = nullptr) const;
 
     /**
+     * @param errorDetected Optional output parameter which indicates
+     * any errors that the client might care about.
+     * @param errorMessage Optional output parameter for a human-readable
+     * error description.
+     *
      * @return Number of items of type T that are waiting to be read from the
      * FMQ.
      */
-    size_t availableToRead() const;
+    size_t availableToRead(Error* errorDetected = nullptr,
+                           std::string* errorMessage = nullptr) const;
 
     /**
      * Returns the size of type T in bytes.
      *
-     * @param Size of T.
+     * @return Size of T.
      */
     size_t getQuantumSize() const;
 
@@ -270,7 +300,10 @@ struct MessageQueueBase {
         /**
          * Gets the length of the MemRegion in bytes.
          */
-        inline size_t getLengthInBytes() const { return length * sizeof(T); }
+        template <class U = T>
+        inline std::enable_if_t<!std::is_same_v<U, MQErased>, size_t> getLengthInBytes() const {
+            return length * kQuantumValue<U>;
+        }
 
       private:
         /* Base address */
@@ -358,6 +391,11 @@ struct MessageQueueBase {
         inline const MemRegion& getSecondRegion() const { return second; }
 
       private:
+        friend MessageQueueBase<MQDescriptorType, T, flavor>;
+
+        bool copyToSized(const T* data, size_t startIdx, size_t nMessages, size_t messageSize);
+        bool copyFromSized(T* data, size_t startIdx, size_t nMessages, size_t messageSize);
+
         /*
          * Given a start index and the number of messages to be
          * read/written, this helper method calculates the
@@ -425,9 +463,31 @@ struct MessageQueueBase {
      */
     bool commitRead(size_t nMessages);
 
+    /**
+     * Get the pointer to the ring buffer. Useful for debugging and fuzzing.
+     */
+    uint8_t* getRingBufferPtr() const { return mRing; }
+
+  protected:
+    /**
+     * Protected constructor that can manually specify the quantum to use.
+     * The only external consumer of this ctor is ErasedMessageQueue, but the
+     * constructor cannot be private because this is a base class.
+     *
+     * @param quantum Size of the element type, in bytes.
+     * Other parameters have semantics given in the corresponding public ctor.
+     */
+
+    MessageQueueBase(size_t numElementsInQueue, bool configureEventFlagWord,
+                     android::base::unique_fd bufferFd, size_t bufferSize, size_t quantum);
+
   private:
-    size_t availableToWriteBytes() const;
-    size_t availableToReadBytes() const;
+    template <class U = T,
+              typename std::enable_if<!std::is_same<U, MQErased>::value, bool>::type = true>
+    static constexpr size_t kQuantumValue = sizeof(T);
+    inline size_t quantum() const;
+    size_t availableToWriteBytes(Error* errorDetected, std::string* errorMessage) const;
+    size_t availableToReadBytes(Error* errorDetected, std::string* errorMessage) const;
 
     MessageQueueBase(const MessageQueueBase& other) = delete;
     MessageQueueBase& operator=(const MessageQueueBase& other) = delete;
@@ -459,6 +519,8 @@ struct MessageQueueBase {
      * lifetime.
      */
     android::hardware::EventFlag* mEventFlag = nullptr;
+
+    const size_t kPageSize = getpagesize();
 };
 
 template <template <typename, MQFlavor> typename MQDescriptorType, typename T, MQFlavor flavor>
@@ -515,6 +577,19 @@ template <template <typename, MQFlavor> typename MQDescriptorType, typename T, M
 bool MessageQueueBase<MQDescriptorType, T, flavor>::MemTransaction::copyFrom(T* data,
                                                                              size_t startIdx,
                                                                              size_t nMessages) {
+    if constexpr (!std::is_same<T, MQErased>::value) {
+        return copyFromSized(data, startIdx, nMessages, kQuantumValue<T>);
+    } else {
+        /* Compile error. */
+        static_assert(!std::is_same<T, MQErased>::value,
+                      "copyFrom without messageSize argument cannot be used with MQErased (use "
+                      "copyFromSized)");
+    }
+}
+
+template <template <typename, MQFlavor> typename MQDescriptorType, typename T, MQFlavor flavor>
+bool MessageQueueBase<MQDescriptorType, T, flavor>::MemTransaction::copyFromSized(
+        T* data, size_t startIdx, size_t nMessages, size_t messageSize) {
     if (data == nullptr) {
         return false;
     }
@@ -532,11 +607,11 @@ bool MessageQueueBase<MQDescriptorType, T, flavor>::MemTransaction::copyFrom(T* 
     }
 
     if (firstReadCount != 0) {
-        memcpy(data, firstBaseAddress, firstReadCount * sizeof(T));
+        memcpy(data, firstBaseAddress, firstReadCount * messageSize);
     }
 
     if (secondReadCount != 0) {
-        memcpy(data + firstReadCount, secondBaseAddress, secondReadCount * sizeof(T));
+        memcpy(data + firstReadCount, secondBaseAddress, secondReadCount * messageSize);
     }
 
     return true;
@@ -546,6 +621,19 @@ template <template <typename, MQFlavor> typename MQDescriptorType, typename T, M
 bool MessageQueueBase<MQDescriptorType, T, flavor>::MemTransaction::copyTo(const T* data,
                                                                            size_t startIdx,
                                                                            size_t nMessages) {
+    if constexpr (!std::is_same<T, MQErased>::value) {
+        return copyToSized(data, startIdx, nMessages, kQuantumValue<T>);
+    } else {
+        /* Compile error. */
+        static_assert(!std::is_same<T, MQErased>::value,
+                      "copyTo without messageSize argument cannot be used with MQErased (use "
+                      "copyToSized)");
+    }
+}
+
+template <template <typename, MQFlavor> typename MQDescriptorType, typename T, MQFlavor flavor>
+bool MessageQueueBase<MQDescriptorType, T, flavor>::MemTransaction::copyToSized(
+        const T* data, size_t startIdx, size_t nMessages, size_t messageSize) {
     if (data == nullptr) {
         return false;
     }
@@ -563,11 +651,11 @@ bool MessageQueueBase<MQDescriptorType, T, flavor>::MemTransaction::copyTo(const
     }
 
     if (firstWriteCount != 0) {
-        memcpy(firstBaseAddress, data, firstWriteCount * sizeof(T));
+        memcpy(firstBaseAddress, data, firstWriteCount * messageSize);
     }
 
     if (secondWriteCount != 0) {
-        memcpy(secondBaseAddress, data + firstWriteCount, secondWriteCount * sizeof(T));
+        memcpy(secondBaseAddress, data + firstWriteCount, secondWriteCount * messageSize);
     }
 
     return true;
@@ -583,7 +671,7 @@ void MessageQueueBase<MQDescriptorType, T, flavor>::initMemory(bool resetPointer
         (mDesc->countGrantors() < hardware::details::kMinGrantorCount)) {
         return;
     }
-    if (mDesc->getQuantum() != sizeof(T)) {
+    if (mDesc->getQuantum() != quantum()) {
         hardware::details::logError(
                 "Payload size differs between the queue instantiation and the "
                 "MQDescriptor.");
@@ -647,7 +735,8 @@ template <template <typename, MQFlavor> typename MQDescriptorType, typename T, M
 MessageQueueBase<MQDescriptorType, T, flavor>::MessageQueueBase(const Descriptor& Desc,
                                                                 bool resetPointers) {
     mDesc = std::unique_ptr<Descriptor>(new (std::nothrow) Descriptor(Desc));
-    if (mDesc == nullptr) {
+    if (mDesc == nullptr || mDesc->getSize() == 0) {
+        hardware::details::logError("MQDescriptor is invalid or queue size is 0.");
         return;
     }
 
@@ -658,18 +747,22 @@ template <template <typename, MQFlavor> typename MQDescriptorType, typename T, M
 MessageQueueBase<MQDescriptorType, T, flavor>::MessageQueueBase(size_t numElementsInQueue,
                                                                 bool configureEventFlagWord,
                                                                 android::base::unique_fd bufferFd,
-                                                                size_t bufferSize) {
+                                                                size_t bufferSize, size_t quantum) {
     // Check if the buffer size would not overflow size_t
-    if (numElementsInQueue > SIZE_MAX / sizeof(T)) {
+    if (numElementsInQueue > SIZE_MAX / quantum) {
         hardware::details::logError("Requested message queue size too large. Size of elements: " +
-                                    std::to_string(sizeof(T)) +
+                                    std::to_string(quantum) +
                                     ". Number of elements: " + std::to_string(numElementsInQueue));
         return;
     }
-    if (bufferFd != -1 && numElementsInQueue * sizeof(T) > bufferSize) {
+    if (numElementsInQueue == 0) {
+        hardware::details::logError("Requested queue size of 0.");
+        return;
+    }
+    if (bufferFd != -1 && numElementsInQueue * quantum > bufferSize) {
         hardware::details::logError("The supplied buffer size(" + std::to_string(bufferSize) +
                                     ") is smaller than the required size(" +
-                                    std::to_string(numElementsInQueue * sizeof(T)) + ").");
+                                    std::to_string(numElementsInQueue * quantum) + ").");
         return;
     }
     /*
@@ -677,7 +770,7 @@ MessageQueueBase<MQDescriptorType, T, flavor>::MessageQueueBase(size_t numElemen
      * read and write pointer counters. If an EventFlag word is to be configured,
      * we also need to allocate memory for the same/
      */
-    size_t kQueueSizeBytes = numElementsInQueue * sizeof(T);
+    size_t kQueueSizeBytes = numElementsInQueue * quantum;
     size_t kMetaDataSize = 2 * sizeof(android::hardware::details::RingBufferPosition);
 
     if (configureEventFlagWord) {
@@ -693,12 +786,12 @@ MessageQueueBase<MQDescriptorType, T, flavor>::MessageQueueBase(size_t numElemen
     if (bufferFd != -1) {
         // Allocate read counter and write counter only. User-supplied memory will be used for the
         // ringbuffer.
-        kAshmemSizePageAligned = (kMetaDataSize + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+        kAshmemSizePageAligned = (kMetaDataSize + kPageSize - 1) & ~(kPageSize - 1);
     } else {
         // Allocate ringbuffer, read counter and write counter.
         kAshmemSizePageAligned = (hardware::details::alignToWordBoundary(kQueueSizeBytes) +
-                                  kMetaDataSize + PAGE_SIZE - 1) &
-                                 ~(PAGE_SIZE - 1);
+                                  kMetaDataSize + kPageSize - 1) &
+                                 ~(kPageSize - 1);
     }
 
     /*
@@ -756,10 +849,10 @@ MessageQueueBase<MQDescriptorType, T, flavor>::MessageQueueBase(size_t numElemen
         }
 
         mDesc = std::unique_ptr<Descriptor>(new (std::nothrow)
-                                                    Descriptor(grantors, mqHandle, sizeof(T)));
+                                                    Descriptor(grantors, mqHandle, quantum));
     } else {
         mDesc = std::unique_ptr<Descriptor>(new (std::nothrow) Descriptor(
-                kQueueSizeBytes, mqHandle, sizeof(T), configureEventFlagWord));
+                kQueueSizeBytes, mqHandle, quantum, configureEventFlagWord));
     }
     if (mDesc == nullptr) {
         native_handle_close(mqHandle);
@@ -771,10 +864,10 @@ MessageQueueBase<MQDescriptorType, T, flavor>::MessageQueueBase(size_t numElemen
 
 template <template <typename, MQFlavor> typename MQDescriptorType, typename T, MQFlavor flavor>
 MessageQueueBase<MQDescriptorType, T, flavor>::~MessageQueueBase() {
-    if (flavor == kUnsynchronizedWrite && mReadPtr != nullptr) {
-        delete mReadPtr;
-    } else if (mReadPtr != nullptr) {
+    if (flavor == kSynchronizedReadWrite && mReadPtr != nullptr) {
         unmapGrantorDescr(mReadPtr, hardware::details::READPTRPOS);
+    } else if (mReadPtr != nullptr) {
+        delete mReadPtr;
     }
     if (mWritePtr != nullptr) {
         unmapGrantorDescr(mWritePtr, hardware::details::WRITEPTRPOS);
@@ -801,8 +894,8 @@ bool MessageQueueBase<MQDescriptorType, T, flavor>::read(T* data) {
 template <template <typename, MQFlavor> typename MQDescriptorType, typename T, MQFlavor flavor>
 bool MessageQueueBase<MQDescriptorType, T, flavor>::write(const T* data, size_t nMessages) {
     MemTransaction tx;
-    return beginWrite(nMessages, &tx) && tx.copyTo(data, 0 /* startIdx */, nMessages) &&
-           commitWrite(nMessages);
+    return beginWrite(nMessages, &tx) &&
+           tx.copyToSized(data, 0 /* startIdx */, nMessages, quantum()) && commitWrite(nMessages);
 }
 
 template <template <typename, MQFlavor> typename MQDescriptorType, typename T, MQFlavor flavor>
@@ -1038,18 +1131,53 @@ bool MessageQueueBase<MQDescriptorType, T, flavor>::readBlocking(T* data, size_t
 }
 
 template <template <typename, MQFlavor> typename MQDescriptorType, typename T, MQFlavor flavor>
-size_t MessageQueueBase<MQDescriptorType, T, flavor>::availableToWriteBytes() const {
-    return mDesc->getSize() - availableToReadBytes();
+inline size_t MessageQueueBase<MQDescriptorType, T, flavor>::quantum() const {
+    if constexpr (std::is_same<T, MQErased>::value) {
+        return mDesc->getQuantum();
+    } else {
+        return kQuantumValue<T>;
+    }
 }
 
 template <template <typename, MQFlavor> typename MQDescriptorType, typename T, MQFlavor flavor>
-size_t MessageQueueBase<MQDescriptorType, T, flavor>::availableToWrite() const {
-    return availableToWriteBytes() / sizeof(T);
+size_t MessageQueueBase<MQDescriptorType, T, flavor>::availableToWriteBytes(
+        Error* errorDetected, std::string* errorMessage) const {
+    size_t queueSizeBytes = mDesc->getSize();
+    Error localErrorDetected = Error::NONE;
+    size_t availableBytes = availableToReadBytes(&localErrorDetected, errorMessage);
+    if (localErrorDetected != Error::NONE) {
+        if (errorDetected != nullptr) {
+            *errorDetected = localErrorDetected;
+        }
+        return 0;
+    }
+    if (queueSizeBytes < availableBytes) {
+        std::string errorMsg =
+                "The write or read pointer has become corrupted. Writing to the queue is no "
+                "longer possible. Queue size: " +
+                std::to_string(queueSizeBytes) + ", available: " + std::to_string(availableBytes);
+        hardware::details::logError(errorMsg);
+        if (errorDetected != nullptr) {
+            *errorDetected = Error::POINTER_CORRUPTION;
+        }
+        if (errorMessage != nullptr) {
+            *errorMessage = std::move(errorMsg);
+        }
+        return 0;
+    }
+    return queueSizeBytes - availableBytes;
 }
 
 template <template <typename, MQFlavor> typename MQDescriptorType, typename T, MQFlavor flavor>
-size_t MessageQueueBase<MQDescriptorType, T, flavor>::availableToRead() const {
-    return availableToReadBytes() / sizeof(T);
+size_t MessageQueueBase<MQDescriptorType, T, flavor>::availableToWrite(
+        Error* errorDetected, std::string* errorMessage) const {
+    return availableToWriteBytes(errorDetected, errorMessage) / quantum();
+}
+
+template <template <typename, MQFlavor> typename MQDescriptorType, typename T, MQFlavor flavor>
+size_t MessageQueueBase<MQDescriptorType, T, flavor>::availableToRead(
+        Error* errorDetected, std::string* errorMessage) const {
+    return availableToReadBytes(errorDetected, errorMessage) / quantum();
 }
 
 template <template <typename, MQFlavor> typename MQDescriptorType, typename T, MQFlavor flavor>
@@ -1067,7 +1195,7 @@ bool MessageQueueBase<MQDescriptorType, T, flavor>::beginWrite(size_t nMessages,
     }
 
     auto writePtr = mWritePtr->load(std::memory_order_relaxed);
-    if (writePtr % sizeof(T) != 0) {
+    if (writePtr % quantum() != 0) {
         hardware::details::logError(
                 "The write pointer has become misaligned. Writing to the queue is no longer "
                 "possible.");
@@ -1080,7 +1208,7 @@ bool MessageQueueBase<MQDescriptorType, T, flavor>::beginWrite(size_t nMessages,
      * From writeOffset, the number of messages that can be written
      * contiguously without wrapping around the ring buffer are calculated.
      */
-    size_t contiguousMessages = (mDesc->getSize() - writeOffset) / sizeof(T);
+    size_t contiguousMessages = (mDesc->getSize() - writeOffset) / quantum();
 
     if (contiguousMessages < nMessages) {
         /*
@@ -1109,7 +1237,7 @@ template <template <typename, MQFlavor> typename MQDescriptorType, typename T, M
  */
 __attribute__((no_sanitize("integer"))) bool
 MessageQueueBase<MQDescriptorType, T, flavor>::commitWrite(size_t nMessages) {
-    size_t nBytesWritten = nMessages * sizeof(T);
+    size_t nBytesWritten = nMessages * quantum();
     auto writePtr = mWritePtr->load(std::memory_order_relaxed);
     writePtr += nBytesWritten;
     mWritePtr->store(writePtr, std::memory_order_release);
@@ -1121,20 +1249,37 @@ MessageQueueBase<MQDescriptorType, T, flavor>::commitWrite(size_t nMessages) {
 }
 
 template <template <typename, MQFlavor> typename MQDescriptorType, typename T, MQFlavor flavor>
-size_t MessageQueueBase<MQDescriptorType, T, flavor>::availableToReadBytes() const {
+size_t MessageQueueBase<MQDescriptorType, T, flavor>::availableToReadBytes(
+        Error* errorDetected, std::string* errorMessage) const {
     /*
      * This method is invoked by implementations of both read() and write() and
      * hence requires a memory_order_acquired load for both mReadPtr and
      * mWritePtr.
      */
-    return mWritePtr->load(std::memory_order_acquire) - mReadPtr->load(std::memory_order_acquire);
+    uint64_t writePtr = mWritePtr->load(std::memory_order_acquire);
+    uint64_t readPtr = mReadPtr->load(std::memory_order_acquire);
+    if (writePtr < readPtr) {
+        std::string errorMsg =
+                "The write or read pointer has become corrupted. Reading from the queue is no "
+                "longer possible. Write pointer: " +
+                std::to_string(writePtr) + ", read pointer: " + std::to_string(readPtr);
+        hardware::details::logError(errorMsg);
+        if (errorDetected != nullptr) {
+            *errorDetected = Error::POINTER_CORRUPTION;
+        }
+        if (errorMessage != nullptr) {
+            *errorMessage = std::move(errorMsg);
+        }
+        return 0;
+    }
+    return writePtr - readPtr;
 }
 
 template <template <typename, MQFlavor> typename MQDescriptorType, typename T, MQFlavor flavor>
 bool MessageQueueBase<MQDescriptorType, T, flavor>::read(T* data, size_t nMessages) {
     MemTransaction tx;
-    return beginRead(nMessages, &tx) && tx.copyFrom(data, 0 /* startIdx */, nMessages) &&
-           commitRead(nMessages);
+    return beginRead(nMessages, &tx) &&
+           tx.copyFromSized(data, 0 /* startIdx */, nMessages, quantum()) && commitRead(nMessages);
 }
 
 template <template <typename, MQFlavor> typename MQDescriptorType, typename T, MQFlavor flavor>
@@ -1159,7 +1304,7 @@ MessageQueueBase<MQDescriptorType, T, flavor>::beginRead(size_t nMessages,
      * stores to mReadPtr from a different thread.
      */
     auto readPtr = mReadPtr->load(std::memory_order_relaxed);
-    if (writePtr % sizeof(T) != 0 || readPtr % sizeof(T) != 0) {
+    if (writePtr % quantum() != 0 || readPtr % quantum() != 0) {
         hardware::details::logError(
                 "The write or read pointer has become misaligned. Reading from the queue is no "
                 "longer possible.");
@@ -1172,7 +1317,7 @@ MessageQueueBase<MQDescriptorType, T, flavor>::beginRead(size_t nMessages,
         return false;
     }
 
-    size_t nBytesDesired = nMessages * sizeof(T);
+    size_t nBytesDesired = nMessages * quantum();
     /*
      * Return if insufficient data to read in FMQ.
      */
@@ -1185,7 +1330,7 @@ MessageQueueBase<MQDescriptorType, T, flavor>::beginRead(size_t nMessages,
      * From readOffset, the number of messages that can be read contiguously
      * without wrapping around the ring buffer are calculated.
      */
-    size_t contiguousMessages = (mDesc->getSize() - readOffset) / sizeof(T);
+    size_t contiguousMessages = (mDesc->getSize() - readOffset) / quantum();
 
     if (contiguousMessages < nMessages) {
         /*
@@ -1226,7 +1371,7 @@ MessageQueueBase<MQDescriptorType, T, flavor>::commitRead(size_t nMessages) {
         return false;
     }
 
-    size_t nBytesRead = nMessages * sizeof(T);
+    size_t nBytesRead = nMessages * quantum();
     readPtr += nBytesRead;
     mReadPtr->store(readPtr, std::memory_order_release);
     return true;
@@ -1273,7 +1418,7 @@ void* MessageQueueBase<MQDescriptorType, T, flavor>::mapGrantorDescr(uint32_t gr
     }
 
     /*
-     * Offset for mmap must be a multiple of PAGE_SIZE.
+     * Offset for mmap must be a multiple of kPageSize.
      */
     if (!hardware::details::isAlignedToWordBoundary(grantors[grantorIdx].offset)) {
         hardware::details::logError("Grantor (index " + std::to_string(grantorIdx) +
@@ -1282,8 +1427,31 @@ void* MessageQueueBase<MQDescriptorType, T, flavor>::mapGrantorDescr(uint32_t gr
         return nullptr;
     }
 
-    int mapOffset = (grantors[grantorIdx].offset / PAGE_SIZE) * PAGE_SIZE;
-    if (grantors[grantorIdx].extent < 0 || grantors[grantorIdx].extent > INT_MAX - PAGE_SIZE) {
+    /*
+     * Expect some grantors to be at least a min size
+     */
+    for (uint32_t i = 0; i < grantors.size(); i++) {
+        switch (i) {
+            case hardware::details::READPTRPOS:
+                if (grantors[i].extent < sizeof(uint64_t)) return nullptr;
+                break;
+            case hardware::details::WRITEPTRPOS:
+                if (grantors[i].extent < sizeof(uint64_t)) return nullptr;
+                break;
+            case hardware::details::DATAPTRPOS:
+                // We don't expect specific data size
+                break;
+            case hardware::details::EVFLAGWORDPOS:
+                if (grantors[i].extent < sizeof(uint32_t)) return nullptr;
+                break;
+            default:
+                // We don't care about unknown grantors
+                break;
+        }
+    }
+
+    int mapOffset = (grantors[grantorIdx].offset / kPageSize) * kPageSize;
+    if (grantors[grantorIdx].extent < 0 || grantors[grantorIdx].extent > INT_MAX - kPageSize) {
         hardware::details::logError(std::string("Grantor (index " + std::to_string(grantorIdx) +
                                                 ") extent value is too large or negative: " +
                                                 std::to_string(grantors[grantorIdx].extent)));
@@ -1293,6 +1461,13 @@ void* MessageQueueBase<MQDescriptorType, T, flavor>::mapGrantorDescr(uint32_t gr
 
     void* address = mmap(0, mapLength, PROT_READ | PROT_WRITE, MAP_SHARED, handle->data[fdIndex],
                          mapOffset);
+    if (address == MAP_FAILED && errno == EPERM && flavor == kUnsynchronizedWrite) {
+        // If the supplied memory is read-only, it would fail with EPERM.
+        // Try again to mmap read-only for the kUnsynchronizedWrite case.
+        // kSynchronizedReadWrite cannot use read-only memory because the
+        // read pointer is stored in the shared memory as well.
+        address = mmap(0, mapLength, PROT_READ, MAP_SHARED, handle->data[fdIndex], mapOffset);
+    }
     if (address == MAP_FAILED) {
         hardware::details::logError(std::string("mmap failed: ") + std::to_string(errno));
         return nullptr;
@@ -1314,7 +1489,7 @@ void MessageQueueBase<MQDescriptorType, T, flavor>::unmapGrantorDescr(void* addr
         return;
     }
 
-    int mapOffset = (grantors[grantorIdx].offset / PAGE_SIZE) * PAGE_SIZE;
+    int mapOffset = (grantors[grantorIdx].offset / kPageSize) * kPageSize;
     int mapLength = grantors[grantorIdx].offset - mapOffset + grantors[grantorIdx].extent;
     void* baseAddress =
             reinterpret_cast<uint8_t*>(address) - (grantors[grantorIdx].offset - mapOffset);
@@ -1328,4 +1503,4 @@ void MessageQueueBase<MQDescriptorType, T, flavor>::unmapGrantorDescr(void* addr
     }
 }
 
-}  // namespace hardware
+}  // namespace android
