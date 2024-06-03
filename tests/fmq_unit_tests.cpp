@@ -419,6 +419,9 @@ long numFds() {
 }
 
 TEST_F(AidlOnlyBadQueueConfig, LookForLeakedFds) {
+#if defined(__Fuchsia__)
+    GTEST_SKIP() << "This test counts fds using procfs, which does not exist on Fuchsia.";
+#endif
     // create/destroy a large number of queues that if we were leaking FDs
     // we could detect it by looking at the number of FDs opened by the this
     // test process.
@@ -743,11 +746,9 @@ TYPED_TEST(BlockingReadWrites, BlockingTimeOutTest) {
  * Test EventFlag wait on a waked flag with a short timeout.
  */
 TYPED_TEST(BlockingReadWrites, ShortEventFlagWaitWithWakeTest) {
-    std::atomic<uint32_t> eventFlagWord;
-    std::atomic_init(&eventFlagWord, static_cast<uint32_t>(kFmqNotFull));
+    std::atomic_init(this->mFw, static_cast<uint32_t>(kFmqNotFull));
     android::hardware::EventFlag* efGroup = nullptr;
-    android::status_t status =
-            android::hardware::EventFlag::createEventFlag(&eventFlagWord, &efGroup);
+    android::status_t status = android::hardware::EventFlag::createEventFlag(this->mFw, &efGroup);
     ASSERT_EQ(android::NO_ERROR, status);
     ASSERT_NE(nullptr, efGroup);
 
@@ -766,11 +767,9 @@ TYPED_TEST(BlockingReadWrites, ShortEventFlagWaitWithWakeTest) {
  * Test on an EventFlag with no wakeup, short timeout.
  */
 TYPED_TEST(BlockingReadWrites, ShortEventFlagWaitWithoutWakeTest) {
-    std::atomic<uint32_t> eventFlagWord;
-    std::atomic_init(&eventFlagWord, static_cast<uint32_t>(kFmqNotFull));
+    std::atomic_init(this->mFw, static_cast<uint32_t>(kFmqNotFull));
     android::hardware::EventFlag* efGroup = nullptr;
-    android::status_t status =
-            android::hardware::EventFlag::createEventFlag(&eventFlagWord, &efGroup);
+    android::status_t status = android::hardware::EventFlag::createEventFlag(this->mFw, &efGroup);
     ASSERT_EQ(android::NO_ERROR, status);
     ASSERT_NE(nullptr, efGroup);
 
@@ -787,7 +786,7 @@ TYPED_TEST(BlockingReadWrites, ShortEventFlagWaitWithoutWakeTest) {
  */
 TYPED_TEST(BlockingReadWrites, FmqWriteAndReadWithShortEventFlagWaitTest) {
     android::hardware::EventFlag* efGroup = nullptr;
-    android::status_t status = android::hardware::EventFlag::createEventFlag(&this->mFw, &efGroup);
+    android::status_t status = android::hardware::EventFlag::createEventFlag(this->mFw, &efGroup);
     ASSERT_EQ(android::NO_ERROR, status);
     ASSERT_NE(nullptr, efGroup);
 
