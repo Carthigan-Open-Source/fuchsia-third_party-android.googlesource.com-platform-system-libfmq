@@ -85,8 +85,6 @@ if __name__ == '__main__':
                 # Only run AIDL tests 0 and 2, not HIDL tests 1 and 3
                 "SynchronizedReadWriteClient/0.*",
                 "SynchronizedReadWriteClient/2.*",
-                # Skip blocking tests until the Rust FMQ interface supports them: TODO(b/339999649)
-                "-*Blocking*",
             ])
             # Enable subset of tests if testing C++ client against the rust server
             gtest_filter = rust_tests if "rust" in server and not "rust" in client else None
