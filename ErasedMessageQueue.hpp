@@ -33,6 +33,11 @@ typedef MQDescriptor<MQErased, SynchronizedReadWrite> ErasedMessageQueueDesc;
 
 GrantorDescriptor convertGrantor(int32_t fdIndex, int32_t offset, int64_t extent);
 
+enum Error : int {
+    NONE,
+    POINTER_CORRUPTION, /** Read/write pointers mismatch */
+};
+
 /**
  * Construct a C++ AIDL MQDescriptor<MQErased, SynchronizedReadWrite> (aka an
  * ErasedMessageQueueDesc) from the fields of a Rust AIDL
@@ -101,6 +106,28 @@ class ErasedMessageQueue {
   public:
     ErasedMessageQueue(const ErasedMessageQueueDesc& desc, bool resetPointers = true);
     ErasedMessageQueue(size_t numElementsInQueue, bool configureEventFlagWord, size_t quantum);
+
+    /**
+     * @param errorDetected Optional output parameter which indicates
+     * any errors that the client might care about.
+     * @param errorMessage Optional output parameter for a human-readable
+     * error description.
+     *
+     * @return Number of items of type T that can be written into the FMQ
+     * without a read.
+     */
+    size_t availableToWrite(Error* errorDetected = nullptr) const;
+
+    /**
+     * @param errorDetected Optional output parameter which indicates
+     * any errors that the client might care about.
+     * @param errorMessage Optional output parameter for a human-readable
+     * error description.
+     *
+     * @return Number of items of type T that are waiting to be read from the
+     * FMQ.
+     */
+    size_t availableToRead(Error* errorDetected = nullptr) const;
 
     /**
      * Get a MemTransaction object to write `nMessages` elements.

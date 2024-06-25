@@ -23,6 +23,7 @@ use fmq_bindgen::{
     MQDescriptor, MemTransaction, NativeHandle, ParcelFileDescriptor, SynchronizedReadWrite,
 };
 
+use std::fmt::Display;
 use std::ptr::addr_of_mut;
 use std::ptr::NonNull;
 use std::sync::atomic::AtomicU32;
@@ -45,6 +46,23 @@ pub unsafe trait Share: Sync {}
 
 // SAFETY: All types implementing the `zerocopy::AsBytes` trait implement `Share`.
 unsafe impl<T: zerocopy::AsBytes + zerocopy::FromBytes + Send + Sync> Share for T {}
+
+#[derive(Debug)]
+pub enum Error {
+    /// The write or read pointer has become corrupted
+    PointerCorruption,
+}
+
+impl Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let msg = match self {
+            Error::PointerCorruption => "The write or read pointer has become corrupted.",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for Error {}
 
 /// An IPC message queue for values of type T.
 pub struct MessageQueue<T> {
@@ -275,6 +293,19 @@ impl<T: Share> MessageQueue<T> {
         desc
     }
 
+    /// Returns the number of items of type T that can be written into the `MessageQueue`
+    /// without a read.
+    pub fn available_to_write(&mut self) -> Result<usize, Error> {
+        let mut error: fmq_bindgen::Error = fmq_bindgen::Error_NONE;
+        // SAFETY: `error` is an out parameter that is not stored.
+        let num_items = unsafe { self.inner.availableToWrite(addr_of_mut!(error)) };
+        match error {
+            fmq_bindgen::Error_NONE => Ok(num_items),
+            fmq_bindgen::Error_POINTER_CORRUPTION => Err(Error::PointerCorruption),
+            _ => panic!("Unknown error variant: {}", error),
+        }
+    }
+
     /// Begin a write transaction. The returned WriteCompletion can be used to
     /// write into the region allocated for the transaction.
     pub fn write(&mut self) -> Option<WriteCompletion<T>> {
@@ -466,6 +497,18 @@ impl<'a, T: Share> Drop for ReadCompletion<'a, T> {
 }
 
 impl<T: Share> MessageQueue<T> {
+    /// Returns the number of items of type T that are waiting to be read from the `MessageQueue`.
+    pub fn available_to_read(&mut self) -> Result<usize, Error> {
+        let mut error: fmq_bindgen::Error = fmq_bindgen::Error_NONE;
+        // SAFETY: `error` is an out parameter that is not stored.
+        let num_items = unsafe { self.inner.availableToRead(addr_of_mut!(error)) };
+        match error {
+            fmq_bindgen::Error_NONE => Ok(num_items),
+            fmq_bindgen::Error_POINTER_CORRUPTION => Err(Error::PointerCorruption),
+            _ => panic!("Unknown error variant: {}", error),
+        }
+    }
+
     /// Begin a read transaction. The returned `ReadCompletion` can be used to
     /// write into the region allocated for the transaction.
     pub fn read(&mut self) -> Option<ReadCompletion<T>> {

@@ -86,6 +86,24 @@ ErasedMessageQueue::ErasedMessageQueue(size_t numElementsInQueue, bool configure
     : inner(new android::AidlMessageQueue<MQErased, SynchronizedReadWrite>(
               numElementsInQueue, configureEventFlagWord, quantum)) {}
 
+size_t ErasedMessageQueue::availableToWrite(Error* errorDetected) const {
+    using InnerError = MessageQueueBase<AidlMQDescriptorShim, MQErased,
+                                        FlavorTypeToValue<SynchronizedReadWrite>::value>::Error;
+    InnerError errorInternal = InnerError::NONE;
+    auto result = inner->availableToWrite(&errorInternal, /*errorMessage=*/nullptr);
+    *errorDetected = static_cast<Error>(errorInternal);
+    return result;
+}
+
+size_t ErasedMessageQueue::availableToRead(Error* errorDetected) const {
+    using InnerError = MessageQueueBase<AidlMQDescriptorShim, MQErased,
+                                        FlavorTypeToValue<SynchronizedReadWrite>::value>::Error;
+    InnerError errorInternal = InnerError::NONE;
+    auto result = inner->availableToRead(&errorInternal, /*errorMessage=*/nullptr);
+    *errorDetected = static_cast<Error>(errorInternal);
+    return result;
+}
+
 bool ErasedMessageQueue::beginWrite(size_t nMessages, MemTransaction* memTx) const {
     MessageQueueBase<AidlMQDescriptorShim, MQErased,
                      FlavorTypeToValue<SynchronizedReadWrite>::value>::MemTransaction memTxInternal;
