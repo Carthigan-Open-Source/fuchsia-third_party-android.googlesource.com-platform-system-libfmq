@@ -398,7 +398,8 @@ fn contiguous_count(txn: &MemTransaction, idx: usize, n_elems: usize) -> usize {
         return 0;
     }
     let region_len = if idx < txn.first.length { txn.first.length } else { txn.second.length };
-    region_len - idx
+    let region_idx = if idx < txn.first.length { idx } else { idx - txn.first.length };
+    region_len - region_idx
 }
 
 /** A read completion from the MessageQueue::read() method.
