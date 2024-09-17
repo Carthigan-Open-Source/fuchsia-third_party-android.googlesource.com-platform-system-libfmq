@@ -44,8 +44,8 @@ use log::error;
 /// the same process. As such, `Share` is a supertrait of `Sync`.
 pub unsafe trait Share: Sync {}
 
-// SAFETY: All types implementing the `zerocopy::AsBytes` trait implement `Share`.
-unsafe impl<T: zerocopy::AsBytes + zerocopy::FromBytes + Send + Sync> Share for T {}
+// SAFETY: All types implementing the `zerocopy::IntoBytes` trait implement `Share`.
+unsafe impl<T: zerocopy::IntoBytes + zerocopy::FromBytes + Send + Sync> Share for T {}
 
 #[derive(Debug)]
 pub enum Error {
