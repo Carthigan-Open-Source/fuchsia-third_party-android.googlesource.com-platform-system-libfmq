@@ -44,13 +44,7 @@ use log::error;
 /// the same process. As such, `Share` is a supertrait of `Sync`.
 pub unsafe trait Share: Sync {}
 
-// SAFETY: All types implementing the `zerocopy::AsBytes` trait implement `Share`.
-// TODO(367420574): Remove this `cfg` once the transition is complete.
-#[cfg(not(zerocopy_transition_final_step))]
-unsafe impl<T: zerocopy::AsBytes + zerocopy::FromBytes + Send + Sync> Share for T {}
 // SAFETY: All types implementing the `zerocopy::IntoBytes` trait implement `Share`.
-// TODO(367420574): Remove this `cfg` once the transition is complete.
-#[cfg(zerocopy_transition_final_step)]
 unsafe impl<T: zerocopy::IntoBytes + zerocopy::FromBytes + Send + Sync> Share for T {}
 
 #[derive(Debug)]
