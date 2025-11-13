@@ -29,6 +29,8 @@
 #include <thread>
 
 #if defined(__Fuchsia__)
+#include <zircon/syscalls.h>
+
 #include "vendor/google/starnix/android/remote_binder/lutex.h"
 #endif
 
@@ -164,9 +166,10 @@ class RegisteredFutex {
   public:
 #if defined(__Fuchsia__)
     RegisteredFutex() {
+        const size_t page_size = zx_system_get_page_size();
         android::base::unique_fd fd(::ashmem_create_region(
-            "RegisteredFutex", PAGE_SIZE));
-        mapping = mmap(0, PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
+            "RegisteredFutex", page_size));
+        mapping = mmap(0, page_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
         if (mapping != MAP_FAILED) {
             starnix::register_lutex(fd.get(), 0, mapping);
         }
@@ -174,7 +177,7 @@ class RegisteredFutex {
 
     ~RegisteredFutex() {
       starnix::unregister_lutex(mapping);
-      munmap(mapping, PAGE_SIZE);
+      munmap(mapping, zx_system_get_page_size());
     }
 #else
     RegisteredFutex() {
